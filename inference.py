@@ -28,18 +28,94 @@ class DiffusionInference(Diffusion):
         super().__init__(*args, **kwargs)
         
         
+    @staticmethod
+    def _get_patch_indices(dim_size: int, w_size: int, s: int) -> List[int]:
+        indices = list(range(0, dim_size - w_size + 1, s))
+        # If the last patch doesn't exactly hit the edge, force a patch at the boundary
+        if not indices or indices[-1] + w_size < dim_size:
+            indices.append(dim_size - w_size)
+        return sorted(list(set(indices)))
+
+    @staticmethod
+    def _resolve_patch_condition(
+        condition: Optional[torch.Tensor],
+        sample_shape: tuple,
+        x_indices: List[int],
+        y_indices: List[int],
+        z_indices: List[int],
+        window_size: int,
+        device: torch.device,
+        dtype: torch.dtype,
+    ):
+        """
+        Normalize `condition` into a function `(ix, iy, iz, i, j, k) -> Tensor[B, C]`
+        supporting:
+          - None: unconditional
+          - (B, C): global condition shared across all patches
+          - (B, C, H, W, D): voxel-level condition map averaged per patch
+          - (B, nx, ny, nz, C): explicit per-patch condition grid
+        """
+        if condition is None:
+            return None
+
+        cond = torch.as_tensor(condition, device=device, dtype=dtype)
+        batch_size = sample_shape[0]
+        spatial_shape = sample_shape[2:]
+        grid_shape = (len(x_indices), len(y_indices), len(z_indices))
+
+        if cond.ndim == 2:
+            if cond.shape[0] != batch_size:
+                if cond.shape[0] == 1:
+                    cond = cond.expand(batch_size, -1)
+                else:
+                    raise ValueError(
+                        f"Condition batch size {cond.shape[0]} does not match sample batch size {batch_size}"
+                    )
+            return lambda ix, iy, iz, i, j, k: cond
+
+        if cond.ndim == 5:
+            if cond.shape[0] != batch_size:
+                if cond.shape[0] == 1:
+                    cond = cond.expand(batch_size, -1, -1, -1, -1)
+                else:
+                    raise ValueError(
+                        f"Condition batch size {cond.shape[0]} does not match sample batch size {batch_size}"
+                    )
+
+            if cond.shape[2:] == spatial_shape:
+                # Voxel-level condition map: (B, C, H, W, D) -> mean over patch window
+                return lambda ix, iy, iz, i, j, k: cond[
+                    :, :, i : i + window_size, j : j + window_size, k : k + window_size
+                ].mean(dim=(2, 3, 4))
+
+            if cond.shape[1:4] == grid_shape:
+                # Explicit per-patch condition grid: (B, nx, ny, nz, C)
+                return lambda ix, iy, iz, i, j, k: cond[:, ix, iy, iz, :]
+
+            raise ValueError(
+                f"5D condition shape {tuple(cond.shape)} must match either voxel map "
+                f"(B, C, {spatial_shape[0]}, {spatial_shape[1]}, {spatial_shape[2]}) or "
+                f"patch grid (B, {grid_shape[0]}, {grid_shape[1]}, {grid_shape[2]}, C)."
+            )
+
+        raise ValueError(
+            f"Unsupported condition ndim={cond.ndim} (shape {tuple(cond.shape)}). "
+            f"Expected 2D (B, C) or 5D (B, C, H, W, D) / (B, nx, ny, nz, C)."
+        )
+
     @torch.no_grad()
     def generate_large_volume(
-        self, 
-        model=None, 
-        sample_shape=(1, 1, 200, 200, 200), 
-        window_size=96, 
-        stride=48, 
+        self,
+        model=None,
+        sample_shape=(1, 1, 200, 200, 200),
+        window_size=96,
+        stride=48,
         inf_timesteps=1000,
         condition=None,
-        w=0.0
+        w=0.0,
+        noise=None,
+        patch_batch_size=1,
     ):
-        
         if model is None:
             if self.ema and self.hparams.validate_with_ema:
                 print("Using EMA model")
@@ -50,45 +126,78 @@ class DiffusionInference(Diffusion):
                 model = self.unet.eval()
 
         device = next(model.parameters()).device
-        x = torch.randn(sample_shape).to(device)
+        if noise is not None:
+            x = torch.as_tensor(noise, device=device, dtype=torch.float32)
+        else:
+            x = torch.randn(sample_shape, device=device)
+
         self.noise_scheduler.set_timesteps(inf_timesteps)
 
-        # Helper function to guarantee edge-to-edge coverage
-        def get_patch_indices(dim_size, w_size, s):
-            indices = list(range(0, dim_size - w_size + 1, s))
-            # If the last patch doesn't exactly hit the edge, force a patch at the boundary
-            if not indices or indices[-1] + w_size < dim_size:
-                indices.append(dim_size - w_size)
-            return sorted(list(set(indices))) # Sort and remove potential duplicates
+        x_indices = self._get_patch_indices(sample_shape[2], window_size, stride)
+        y_indices = self._get_patch_indices(sample_shape[3], window_size, stride)
+        z_indices = self._get_patch_indices(sample_shape[4], window_size, stride)
 
-        x_indices = get_patch_indices(sample_shape[2], window_size, stride)
-        y_indices = get_patch_indices(sample_shape[3], window_size, stride)
-        z_indices = get_patch_indices(sample_shape[4], window_size, stride)
+        get_patch_cond = self._resolve_patch_condition(
+            condition=condition,
+            sample_shape=sample_shape,
+            x_indices=x_indices,
+            y_indices=y_indices,
+            z_indices=z_indices,
+            window_size=window_size,
+            device=device,
+            dtype=x.dtype,
+        )
+
+        patch_coords = [
+            (ix, iy, iz, i, j, k)
+            for ix, i in enumerate(x_indices)
+            for iy, j in enumerate(y_indices)
+            for iz, k in enumerate(z_indices)
+        ]
+        batch_size = sample_shape[0]
+        patch_batch_size = max(1, int(patch_batch_size))
 
         for t in tqdm(self.noise_scheduler.timesteps):
             combined_noise = torch.zeros_like(x)
             count_mask = torch.zeros_like(x)
-            
-            for i in x_indices:
-                for j in y_indices:
-                    for k in z_indices:
-                        
-                        patch = x[:, :, i:i+window_size, j:j+window_size, k:k+window_size]
-                        ts = torch.full((patch.shape[0],), t, device=device, dtype=torch.long)
-                        
-                        if condition is not None:
-                            noise_cond = model(patch, ts, condition)
-                            noise_uncond = model(patch, ts, None)
-                            eps = ((1 + w) * noise_cond) - (w * noise_uncond)
-                        else:
-                            eps = model(patch, ts, None)
-                        
-                        combined_noise[:, :, i:i+window_size, j:j+window_size, k:k+window_size] += eps
-                        count_mask[:, :, i:i+window_size, j:j+window_size, k:k+window_size] += 1
+
+            for start in range(0, len(patch_coords), patch_batch_size):
+                chunk = patch_coords[start : start + patch_batch_size]
+                patches = torch.cat(
+                    [
+                        x[:, :, i : i + window_size, j : j + window_size, k : k + window_size]
+                        for _, _, _, i, j, k in chunk
+                    ],
+                    dim=0,
+                )
+                ts = torch.full((patches.shape[0],), t, device=device, dtype=torch.long)
+
+                if get_patch_cond is not None:
+                    cond_batch = torch.cat(
+                        [get_patch_cond(ix, iy, iz, i, j, k) for ix, iy, iz, i, j, k in chunk],
+                        dim=0,
+                    )
+                    noise_cond = model(patches, ts, cond_batch)
+                    if w != 0.0:
+                        noise_uncond = model(patches, ts, None)
+                        eps_all = ((1 + w) * noise_cond) - (w * noise_uncond)
+                    else:
+                        eps_all = noise_cond
+                else:
+                    eps_all = model(patches, ts, None)
+
+                for idx, (_, _, _, i, j, k) in enumerate(chunk):
+                    eps = eps_all[idx * batch_size : (idx + 1) * batch_size]
+                    combined_noise[
+                        :, :, i : i + window_size, j : j + window_size, k : k + window_size
+                    ] += eps
+                    count_mask[
+                        :, :, i : i + window_size, j : j + window_size, k : k + window_size
+                    ] += 1
 
             # Clamp mask to 1 to prevent any stray division by zero
             combined_noise /= count_mask.clamp(min=1)
-            
+
             x = self.noise_scheduler.step(combined_noise, t, x).prev_sample
 
         return x.cpu().numpy()
@@ -156,7 +265,7 @@ class DiffusionInference(Diffusion):
         
         noise = noise.to('cpu') # to remove noise from GPU
         
-        if config["img_size"]<=96:
+        if config["img_size"] <= 96 and not config.get("force_large_volume", False):
             # Generate samples
             generated_samples = self.generate(
                 inf_timesteps=config["inf_timesteps"],
@@ -169,8 +278,12 @@ class DiffusionInference(Diffusion):
             generated_samples = self.generate_large_volume(
                 inf_timesteps=config["inf_timesteps"],
                 sample_shape=sample_shape,
+                window_size=config.get("window_size", 96),
+                stride=config.get("stride", 48),
                 condition=processed_conditions,
                 w=config["w_guidance"],
+                noise=predetermined_noise,
+                patch_batch_size=config.get("patch_batch_size", 1),
             )
 
         # Ensure proper shape (add channel dim if squeezed)
@@ -400,13 +513,22 @@ class InferenceDataset(Dataset):
                     f"Failed to load condition file {self.condition_file}: {e}"
                 )
 
-            # Validate shape
-            if conditions_array.ndim != 2:
+            # Validate shape:
+            # - 2D: (N, C) global condition per sample
+            # - 5D: (N, C, H, W, D) voxel-level condition map, OR (N, nx, ny, nz, C) per-patch grid
+            if conditions_array.ndim == 2:
+                self.dataset_size, file_condition_dim = conditions_array.shape
+            elif conditions_array.ndim == 5:
+                self.dataset_size = conditions_array.shape[0]
+                if conditions_array.shape[2:] == (self.img_size, self.img_size, self.img_size):
+                    file_condition_dim = conditions_array.shape[1]
+                else:
+                    file_condition_dim = conditions_array.shape[-1]
+            else:
                 raise ValueError(
-                    f"Condition file must contain 2D array (N, C), got shape {conditions_array.shape}"
+                    f"Condition file must contain 2D array (N, C) or 5D array "
+                    f"(N, C, H, W, D) / (N, nx, ny, nz, C), got shape {conditions_array.shape}"
                 )
-
-            self.dataset_size, file_condition_dim = conditions_array.shape
 
             # Validate condition dimension against model
             if (
@@ -719,6 +841,9 @@ def main():
         help="Number of samples (used only if condition_file is None)",
     )
     parser.add_argument("--img_size", type=int, default=96, help="Image size (cubic)")
+    parser.add_argument("--window_size", type=int, default=96, help="Sliding window size for large-volume MultiDiffusion")
+    parser.add_argument("--stride", type=int, default=48, help="Sliding window stride for large-volume MultiDiffusion")
+    parser.add_argument("--patch_batch_size", type=int, default=1, help="Number of patches to batch per step in large-volume MultiDiffusion")
     parser.add_argument("--channels", type=int, default=1, help="Number of channels")
     parser.add_argument(
         "--inf_timesteps",
@@ -813,10 +938,14 @@ def main():
         "use_ema": args.use_ema,
         "channels": args.channels,
         "img_size": args.img_size,
+        "window_size": args.window_size,
+        "stride": args.stride,
+        "patch_batch_size": args.patch_batch_size,
         "is_conditional": is_conditional,
     }
 
-    model = torch.compile(model)
+    if torch.cuda.is_available():
+        model = torch.compile(model)
 
     # Calculate total GPUs and print info
     total_gpus = max(1, args.gpus * args.num_nodes)
@@ -826,6 +955,8 @@ def main():
     metadata = {
         "num_samples_requested": actual_num_samples,
         "img_size": args.img_size,
+        "window_size": args.window_size,
+        "stride": args.stride,
         "channels": args.channels,
         "inf_timesteps": effective_inf_timesteps,
         "w_guidance": args.w,
@@ -849,6 +980,8 @@ def main():
     if total_gpus > 1:
         strategy = "ddp"  # or "ddp_find_unused_parameters_true" if needed
 
+    precision = "16-mixed" if torch.cuda.is_available() else "32-true"
+
     trainer = Trainer(
         accelerator="auto",
         devices=args.gpus if args.gpus > 0 else 1,
@@ -857,7 +990,7 @@ def main():
         logger=False,
         enable_checkpointing=False,
         enable_progress_bar=True,
-        precision="16-mixed",
+        precision=precision,
         callbacks=[prediction_writer],
         deterministic=True,
     )
