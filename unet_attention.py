@@ -221,9 +221,11 @@ class SelfAttention(nn.Module):
         qkv = self.qkv(self.norm(x))
         q, k, v = qkv.view(b, 3, self.num_heads, self.head_dim, n).unbind(dim=1)
         # (B, heads, N, head_dim)
-        q = q.transpose(-2, -1)
-        k = k.transpose(-2, -1)
-        v = v.transpose(-2, -1)
+        # contiguous: fused SDPA kernels need stride 1 in the last dim, otherwise
+        # it falls back to the math kernel, which materializes N x N in fp32
+        q = q.transpose(-2, -1).contiguous()
+        k = k.transpose(-2, -1).contiguous()
+        v = v.transpose(-2, -1).contiguous()
 
         out = F.scaled_dot_product_attention(q, k, v)
         out = out.transpose(-2, -1).contiguous().view(b, c, h, w, d)
@@ -264,7 +266,7 @@ class CrossAttention(nn.Module):
         k_len = context.shape[1]
 
         q = self.to_q(self.norm(x))
-        q = q.view(b, self.num_heads, self.head_dim, n).transpose(-2, -1)
+        q = q.view(b, self.num_heads, self.head_dim, n).transpose(-2, -1).contiguous()
 
         ctx = self.context_norm(context)
         k, v = self.to_kv(ctx).view(b, k_len, 2, self.num_heads, self.head_dim).unbind(dim=2)

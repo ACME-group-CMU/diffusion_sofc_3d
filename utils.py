@@ -2,7 +2,7 @@ import numpy as np
 import torch
 import multiprocessing as mp
 from pqdm.processes import pqdm
-from Segment.UpdatedAutomatedPWPID import segmentation_utils as seg
+from Automated_PWPID import segmentation_utils as seg
 from skimage.segmentation import watershed
 from scipy.signal import find_peaks, argrelmin
 import cc3d
