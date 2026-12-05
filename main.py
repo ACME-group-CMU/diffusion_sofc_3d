@@ -1,5 +1,8 @@
 import os
+import sys
+import signal
 import argparse
+import subprocess
 import typing
 import warnings
 from omegaconf import OmegaConf
@@ -10,7 +13,8 @@ from torch.utils.data import DataLoader, WeightedRandomSampler
 from pytorch_lightning import LightningDataModule, Trainer, seed_everything
 from pytorch_lightning.loggers import TensorBoardLogger
 from pytorch_lightning.callbacks.progress import TQDMProgressBar
-from pytorch_lightning.callbacks import ModelCheckpoint
+from pytorch_lightning.callbacks import Callback, ModelCheckpoint
+from pytorch_lightning.plugins.environments import SLURMEnvironment
 from pytorch_lightning.utilities import rank_zero_only
 
 from diffusion import Diffusion
@@ -115,7 +119,6 @@ def main(config):
         monitor="epoch",
         mode="max",
         every_n_epochs=50,
-        save_last=True,
         filename="loss-{epoch:03d}-{loss:.6f}",
     )
 
@@ -127,8 +130,24 @@ def main(config):
         filename="loss-{epoch:03d}-{step:03d}-{loss:.6f}",
     )
 
+    # Frequently refreshed last.ckpt, used to resume after preemption / time limit.
+    resume_callback = ModelCheckpoint(
+        save_top_k=0,
+        save_last=True,
+        every_n_train_steps=config.training.get("resume_every_n_steps", 1000),
+    )
+
     tqdm_callback = TQDMProgressBar(refresh_rate=64)
-    logger = TensorBoardLogger(save_dir=config.logging.dir, name="lightning_logs")
+
+    # Fixed run folder so a requeued job (same SLURM_JOB_ID) writes to the same place.
+    run_name = config.logging.get("run_name", None) or os.environ.get("SLURM_JOB_ID")
+    logger = TensorBoardLogger(
+        save_dir=config.logging.dir, name="lightning_logs", version=run_name
+    )
+    ckpt_path = resolve_resume_ckpt(logger.log_dir, config.logging.ckpt)
+
+    # Our PreemptionHandler replaces Lightning's SLURM auto-requeue.
+    plugins = [SLURMEnvironment(auto_requeue=False)] if SLURMEnvironment.detect() else None
 
     trainer = Trainer(
         logger=logger,
@@ -146,14 +165,67 @@ def main(config):
             checkpoint_callback_2,
             best_callback,
             best_val_callback,
+            resume_callback,
+            PreemptionHandler(os.path.join(logger.log_dir, "checkpoints", "last.ckpt")),
         ],
+        plugins=plugins,
         precision=config.training.precision,
         gradient_clip_val=config.training.clip_val,
         accumulate_grad_batches=config.training.grad_accumulate,
     )
 
     save_config(config, logger.log_dir)
-    trainer.fit(model, dm, ckpt_path=config.logging.ckpt)
+    trainer.fit(model, dm, ckpt_path=ckpt_path)
+
+
+def resolve_resume_ckpt(log_dir: str, fallback: typing.Optional[str]) -> typing.Optional[str]:
+    """Resume from this run's last.ckpt if it exists, else use the configured checkpoint."""
+    last = os.path.join(log_dir, "checkpoints", "last.ckpt")
+    if os.path.isfile(last):
+        print(f"Resuming from {last}")
+        return last
+    return fallback
+
+
+class PreemptionHandler(Callback):
+    """Save last.ckpt and exit on SIGTERM (preemption) or SIGUSR1 (time limit; also requeues).
+
+    Signals only set a flag; the checkpoint is written at the next training-batch boundary so
+    the saved state is consistent. Requeue after SIGTERM is left to Slurm (preempt mode REQUEUE
+    with --requeue), so a manual scancel is not undone.
+    """
+
+    def __init__(self, ckpt_path: str):
+        self.ckpt_path = ckpt_path
+        self.received: typing.Optional[int] = None
+
+    def _handler(self, signum, frame):
+        if self.received is None:
+            self.received = signum
+            print(f"Received signal {signum}; will checkpoint at the next step.", flush=True)
+
+    def on_train_start(self, trainer, pl_module):
+        # Installed here, after Lightning registers its own handlers, so ours take effect.
+        signal.signal(signal.SIGTERM, self._handler)
+        signal.signal(signal.SIGUSR1, self._handler)
+
+    def on_train_batch_end(self, trainer, pl_module, outputs, batch, batch_idx):
+        if self.received is None:
+            return
+        trainer.save_checkpoint(self.ckpt_path)
+        if trainer.is_global_zero:
+            print(f"Saved {self.ckpt_path} at step {trainer.global_step}.", flush=True)
+            job_id = os.environ.get("SLURM_JOB_ID")
+            if self.received == signal.SIGUSR1 and job_id:
+                try:
+                    result = subprocess.run(["scontrol", "requeue", job_id])
+                    print(f"scontrol requeue {job_id} -> exit code {result.returncode}", flush=True)
+                except OSError as e:
+                    print(f"Requeue failed ({e}); resubmit manually to resume.", flush=True)
+        trainer.strategy.barrier()
+        sys.stdout.flush()
+        sys.stderr.flush()
+        os._exit(0)
 
 
 @rank_zero_only
