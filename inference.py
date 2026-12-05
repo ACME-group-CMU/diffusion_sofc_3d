@@ -103,6 +103,14 @@ class DiffusionInference(Diffusion):
             f"Expected 2D (B, C) or 5D (B, C, H, W, D) / (B, nx, ny, nz, C)."
         )
 
+    @staticmethod
+    def _make_blend_window(window_size: int, device: torch.device, dtype: torch.dtype) -> torch.Tensor:
+        """Create a smooth 3D cosine/Hann blending window for MultiDiffusion overlap."""
+        w_1d = torch.hann_window(window_size + 2, periodic=False, device=device, dtype=dtype)[1:-1]
+        w_1d = w_1d.clamp(min=1e-3)
+        w_3d = w_1d[:, None, None] * w_1d[None, :, None] * w_1d[None, None, :]
+        return w_3d.unsqueeze(0).unsqueeze(0)
+
     @torch.no_grad()
     def generate_large_volume(
         self,
@@ -115,12 +123,16 @@ class DiffusionInference(Diffusion):
         w=0.0,
         noise=None,
         patch_batch_size=1,
+        sr_img=None,
+        guidance_interval=None,
     ):
+        applied_ema = False
         if model is None:
             if self.ema and self.hparams.validate_with_ema:
                 print("Using EMA model")
                 self.ema.apply_shadow()
                 model = self.ema.model.eval()
+                applied_ema = True
             else:
                 print("Using standard Unet")
                 model = self.unet.eval()
@@ -130,6 +142,8 @@ class DiffusionInference(Diffusion):
             x = torch.as_tensor(noise, device=device, dtype=torch.float32)
         else:
             x = torch.randn(sample_shape, device=device)
+
+        sr_t = torch.as_tensor(sr_img, device=device, dtype=x.dtype) if sr_img is not None else None
 
         self.noise_scheduler.set_timesteps(inf_timesteps)
 
@@ -156,8 +170,20 @@ class DiffusionInference(Diffusion):
         ]
         batch_size = sample_shape[0]
         patch_batch_size = max(1, int(patch_batch_size))
+        blend_window = self._make_blend_window(window_size, device, x.dtype)
 
-        for t in tqdm(self.noise_scheduler.timesteps):
+        amp_enabled = device.type == "cuda"
+        amp_dtype = torch.bfloat16 if (amp_enabled and torch.cuda.is_bf16_supported()) else torch.float16
+        timesteps = self.noise_scheduler.timesteps
+        total_steps = len(timesteps)
+
+        for step_idx, t in enumerate(tqdm(timesteps)):
+            t_int = int(t.item())
+            frac = step_idx / max(1, total_steps - 1)
+            in_guidance = (
+                guidance_interval is None
+                or (guidance_interval[0] <= frac <= guidance_interval[1])
+            )
             combined_noise = torch.zeros_like(x)
             count_mask = torch.zeros_like(x)
 
@@ -170,37 +196,74 @@ class DiffusionInference(Diffusion):
                     ],
                     dim=0,
                 )
-                ts = torch.full((patches.shape[0],), t, device=device, dtype=torch.long)
-
-                if get_patch_cond is not None:
-                    cond_batch = torch.cat(
-                        [get_patch_cond(ix, iy, iz, i, j, k) for ix, iy, iz, i, j, k in chunk],
+                p_bs = patches.shape[0]
+                sr_patches = (
+                    torch.cat(
+                        [
+                            sr_t[:, :, i : i + window_size, j : j + window_size, k : k + window_size]
+                            for _, _, _, i, j, k in chunk
+                        ],
                         dim=0,
                     )
-                    noise_cond = model(patches, ts, cond_batch)
-                    if w != 0.0:
-                        noise_uncond = model(patches, ts, None)
-                        eps_all = ((1 + w) * noise_cond) - (w * noise_uncond)
-                    else:
-                        eps_all = noise_cond
-                else:
-                    eps_all = model(patches, ts, None)
+                    if sr_t is not None
+                    else None
+                )
 
+                with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_enabled):
+                    if get_patch_cond is not None:
+                        cond_batch = torch.cat(
+                            [get_patch_cond(ix, iy, iz, i, j, k) for ix, iy, iz, i, j, k in chunk],
+                            dim=0,
+                        )
+                        if w != 0.0 and in_guidance:
+                            patches_double = torch.cat((patches, patches), dim=0)
+                            ts_double = torch.full((p_bs * 2,), t_int, device=device, dtype=torch.long)
+                            cond_double = torch.cat((cond_batch, cond_batch), dim=0)
+                            drop_mask = torch.cat(
+                                (
+                                    torch.zeros(p_bs, device=device, dtype=torch.bool),
+                                    torch.ones(p_bs, device=device, dtype=torch.bool),
+                                ),
+                                dim=0,
+                            )
+                            sr_double = (
+                                torch.cat((sr_patches, sr_patches), dim=0)
+                                if sr_patches is not None
+                                else None
+                            )
+                            eps_both = model(
+                                patches_double,
+                                ts_double,
+                                cond_double,
+                                drop_mask=drop_mask,
+                                sr_img=sr_double,
+                            )
+                            noise_cond, noise_uncond = eps_both.chunk(2, dim=0)
+                            eps_all = ((1.0 + w) * noise_cond) - (w * noise_uncond)
+                        else:
+                            ts = torch.full((p_bs,), t_int, device=device, dtype=torch.long)
+                            eps_all = model(patches, ts, cond_batch, sr_img=sr_patches)
+                    else:
+                        ts = torch.full((p_bs,), t_int, device=device, dtype=torch.long)
+                        eps_all = model(patches, ts, None, sr_img=sr_patches)
+
+                eps_all = eps_all.to(x.dtype)
                 for idx, (_, _, _, i, j, k) in enumerate(chunk):
                     eps = eps_all[idx * batch_size : (idx + 1) * batch_size]
                     combined_noise[
                         :, :, i : i + window_size, j : j + window_size, k : k + window_size
-                    ] += eps
+                    ] += eps * blend_window
                     count_mask[
                         :, :, i : i + window_size, j : j + window_size, k : k + window_size
-                    ] += 1
+                    ] += blend_window
 
-            # Clamp mask to 1 to prevent any stray division by zero
-            combined_noise /= count_mask.clamp(min=1)
+            combined_noise /= count_mask.clamp(min=1e-6)
+            x = self.noise_scheduler.step(combined_noise, t_int, x).prev_sample
 
-            x = self.noise_scheduler.step(combined_noise, t, x).prev_sample
-
-        return x.cpu().numpy()
+        out = x.cpu().numpy()
+        if applied_ema:
+            self.ema.restore()
+        return out
 
     @torch.no_grad()
     def predict_step(self, batch, batch_idx):
@@ -216,28 +279,15 @@ class DiffusionInference(Diffusion):
         config = self.inference_config
 
         # Use existing get_input method to parse batch format
-        noise, condition,_ = self.get_input(batch)
-        
-        if hasattr(self, 'global_rank'):
+        noise, condition, _, sr_img = self.get_input(batch)
+
+        if hasattr(self, "global_rank"):
             rank = self.global_rank
         else:
             rank = torch.distributed.get_rank() if torch.distributed.is_initialized() else 0
-            
-        if batch_idx==0:
-            seed_everything(42+rank)
-        
-        
-        print(f"=== PREDICT STEP DEBUG ===")
-        print(f"GPU Rank: {rank}, Batch idx: {batch_idx}")
-        print(f"PyTorch RNG state: {torch.get_rng_state()[0].clone().cpu().detach().numpy()}")
-        
-        # Check the batch content
-        #noise, condition = self.get_input(batch)
-        print(f"Batch noise shape: {noise.shape}")
-        print(f"First noise value: {noise[0, 0, 0, 0, 0].clone().cpu().detach().numpy()}")
-        if condition is not None:
-            print(f"Condition shape: {condition.shape}")
-        print(f"=========================")
+
+        if batch_idx == 0:
+            seed_everything(42 + rank)
 
         batch_size = noise.shape[0]  # Get batch size from noise tensor
 
@@ -272,7 +322,8 @@ class DiffusionInference(Diffusion):
                 sample_shape=sample_shape,
                 condition=processed_conditions,
                 w=config["w_guidance"],
-                noise=predetermined_noise,  # Pass predetermined noise
+                noise=predetermined_noise,
+                sr_img=sr_img,
             )
         else:
             generated_samples = self.generate_large_volume(
@@ -284,6 +335,7 @@ class DiffusionInference(Diffusion):
                 w=config["w_guidance"],
                 noise=predetermined_noise,
                 patch_batch_size=config.get("patch_batch_size", 1),
+                sr_img=sr_img,
             )
 
         # Ensure proper shape (add channel dim if squeezed)
@@ -328,23 +380,26 @@ class DistributedSampleWriter(BasePredictionWriter):
                 if pred_batch["conditions"] is not None:
                     gpu_conditions.append(pred_batch["conditions"])
 
-        # Concatenate samples from this GPU
+        # Concatenate samples from this GPU and quantize to uint8 before temp write
         if gpu_samples:
             all_gpu_samples = np.concatenate(gpu_samples, axis=0)
+            all_gpu_samples = (
+                (((all_gpu_samples + 1.0) / 2.0) * 255.0).clip(0, 255).astype(np.uint8)
+            )
             all_gpu_conditions = (
                 np.concatenate(gpu_conditions, axis=0) if gpu_conditions else None
             )
         else:
-            all_gpu_samples = np.array([])
+            all_gpu_samples = np.array([], dtype=np.uint8)
             all_gpu_conditions = None
 
-        # Save this GPU's results to temporary file
+        # Save uncompressed temp file per GPU; only final output is compressed
         temp_file = os.path.join(self.temp_dir, f"gpu_{trainer.global_rank}.npz")
         save_data = {"samples": all_gpu_samples}
         if all_gpu_conditions is not None:
             save_data["conditions"] = all_gpu_conditions
 
-        np.savez_compressed(temp_file, **save_data)
+        np.savez(temp_file, **save_data)
 
         # Force flush to disk before barrier (critical for NFS filesystems)
         with open(temp_file, 'rb') as f:
@@ -407,7 +462,8 @@ class DistributedSampleWriter(BasePredictionWriter):
             final_conditions = final_conditions[:requested_samples]
 
         final_samples = final_samples.squeeze()
-        final_samples = (((final_samples + 1) / 2) * 255).astype(np.uint8)
+        if final_samples.dtype != np.uint8:
+            final_samples = (((final_samples + 1.0) / 2.0) * 255.0).clip(0, 255).astype(np.uint8)
         # Prepare final save data
         save_data = {
             "samples": final_samples,
@@ -945,7 +1001,7 @@ def main():
     }
 
     if torch.cuda.is_available():
-        model = torch.compile(model)
+        model.unet = torch.compile(model.unet)
 
     # Calculate total GPUs and print info
     total_gpus = max(1, args.gpus * args.num_nodes)
@@ -980,7 +1036,10 @@ def main():
     if total_gpus > 1:
         strategy = "ddp"  # or "ddp_find_unused_parameters_true" if needed
 
-    precision = "16-mixed" if torch.cuda.is_available() else "32-true"
+    if torch.cuda.is_available():
+        precision = "bf16-mixed" if torch.cuda.is_bf16_supported() else "16-mixed"
+    else:
+        precision = "32-true"
 
     trainer = Trainer(
         accelerator="auto",

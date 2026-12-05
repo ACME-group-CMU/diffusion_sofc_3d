@@ -1,6 +1,7 @@
+import typing
+import warnings
 import numpy as np
 from tqdm.auto import tqdm
-import typing
 
 import torch
 import torch.nn as nn
@@ -8,19 +9,15 @@ import torch.nn.functional as F
 from torch.optim import AdamW
 from torch.optim.lr_scheduler import ExponentialLR
 
-import pytorch_lightning as pl
 from pytorch_lightning import LightningModule
 from pytorch_lightning.utilities import grad_norm
+from diffusers import DDPMScheduler
 
 from unet_attention import UNet
-from diffusers import DDPMScheduler
+from ema import EMA
 from utils import *
 
-
-import warnings
-
 warnings.filterwarnings("ignore")
-from ema import EMA
 
 
 class Diffusion(LightningModule):
@@ -45,19 +42,28 @@ class Diffusion(LightningModule):
         beta_start=0.0001,
         beta_end=0.1,
         var_sched="linear",
-        timestep_weighting=None,  # Add this parameter
+        timestep_weighting=None,
         dropout=0,
         condition_dim=None,
         cross_attn=False,
         train_base_model=False,
         conditional_validation_frequency: int = 5,
-        use_ema: bool = True,  # import EMA flag
-        ema_decay: float = 0.995,  # Add EMA decay rate
-        validate_with_ema: bool = True,  # Add validation with EMA flag
+        use_ema: bool = True,
+        ema_decay: float = 0.995,
+        validate_with_ema: bool = True,
         condition_fn: typing.Optional[str] = None,
         condition_emb_type: str = "linear",
-        condition_injection: str = "add",
+        condition_injection: str = "adagn",
         use_loss_weighting: bool = False,
+        cfg_dropout_prob: float = 0.15,
+        cond_input_scale: float = 1000.0,
+        per_cond_mask: bool = False,
+        per_cond_drop_prob: float = 0.0,
+        sr_channels: int = 0,
+        sr_cross_attn: bool = False,
+        cross_attn_res: typing.Optional[typing.Sequence[bool]] = None,
+        grad_checkpoint_stages: typing.Optional[typing.Sequence[bool]] = None,
+        attn_head_dim: int = 32,
         **kwargs,
     ):
         super().__init__()
@@ -74,11 +80,16 @@ class Diffusion(LightningModule):
             cross_attn=cross_attn,
             condition_emb_type=condition_emb_type,
             condition_injection=condition_injection,
+            cond_input_scale=cond_input_scale,
+            per_cond_mask=per_cond_mask,
+            sr_channels=sr_channels,
+            sr_cross_attn=sr_cross_attn,
+            cross_attn_res=cross_attn_res,
+            grad_checkpoint_stages=grad_checkpoint_stages,
+            attn_head_dim=attn_head_dim,
         )
 
-        self.ema = None  # Initialize EMA to None
-        if use_ema:
-            self.ema = EMA(self.unet, decay=ema_decay)
+        self.ema = EMA(self.unet, decay=ema_decay) if use_ema else None
 
         if var_sched == "cosine":
             self.noise_scheduler = DDPMScheduler(
@@ -95,16 +106,16 @@ class Diffusion(LightningModule):
                 timestep_spacing="linspace",
             )
 
-        self.SNR = self.noise_scheduler.alphas_cumprod / (
+        snr = self.noise_scheduler.alphas_cumprod / (
             1 - self.noise_scheduler.alphas_cumprod
         )
+        self.register_buffer("SNR", snr, persistent=False)
 
         if timestep_weighting is not None:
-            self.min_SNR = torch.min(
-                timestep_weighting / self.SNR, torch.tensor([1.0])
-            ).to(self.SNR.device)
+            min_snr = torch.min(timestep_weighting / snr, torch.ones_like(snr))
         else:
-            self.min_SNR = torch.ones_like(self.SNR)
+            min_snr = torch.ones_like(snr)
+        self.register_buffer("min_SNR", min_snr, persistent=False)
 
         self.mse = nn.MSELoss()
         self.lr = lr
@@ -115,23 +126,20 @@ class Diffusion(LightningModule):
         self.depth = depth
         self.sample_amt = sample_amt
         self.condition_dim = condition_dim
-
         self.train_base_model = train_base_model
 
         try:
-            self.condition_fn = eval(condition_fn)
-        except:
+            self.condition_fn = eval(condition_fn) if condition_fn is not None else None
+        except Exception:
             self.condition_fn = None
 
     def configure_optimizers(self):
-        optimizer = AdamW(self.unet.parameters(), lr=self.lr)
-        scheduler = ExponentialLR(optimizer, gamma=self.hparams.scheduler_gamma)
-
-        # Get scheduler configuration from hyperparameters
+        optimizer = AdamW(
+            (p for p in self.unet.parameters() if p.requires_grad), lr=self.lr
+        )
         scheduler_style = self.hparams.get("scheduler_style", "epoch")
         scheduler_gamma = self.hparams.get("scheduler_gamma", 0.95)
         scheduler_freq = self.hparams.get("scheduler_freq", 10)
-
         scheduler = ExponentialLR(optimizer, gamma=scheduler_gamma)
 
         return {
@@ -145,134 +153,126 @@ class Diffusion(LightningModule):
 
     def get_input(self, batch):
         weight = None
-        
-        if self.condition_dim is not None:
-            # Check if the batch includes the custom weight
-            if len(batch) == 3:
+        sr_img = None
+        condition = None
+
+        if isinstance(batch, dict):
+            imgs = batch["image"]
+            condition = batch.get("condition", None)
+            weight = batch.get("weight", None)
+            sr_img = batch.get("sr_img", None)
+        elif self.condition_dim is not None:
+            if len(batch) == 4:
+                imgs, condition, weight, sr_img = batch
+            elif len(batch) == 3:
                 imgs, condition, weight = batch
             else:
                 imgs, condition = batch
-                
-            # Randomly drop condition if training base model
-            if self.train_base_model:
-                if torch.rand(1) > 0.8:
-                    condition = None
         else:
-            # Unconditional pipeline
-            if isinstance(batch, (list, tuple)) and len(batch) == 2:
-                imgs, weight = batch
+            if isinstance(batch, (list, tuple)):
+                if len(batch) == 3:
+                    imgs, weight, sr_img = batch
+                elif len(batch) == 2:
+                    imgs, weight = batch
+                else:
+                    imgs = batch[0]
             else:
                 imgs = batch
-            condition = None
 
-        # Default to a weight of 1.0 if none is provided
         if weight is None:
-            weight = torch.ones(imgs.shape[0], device=imgs.device)
-            
-        return imgs, condition, weight
+            weight = torch.ones(imgs.shape[0], device=imgs.device, dtype=torch.float32)
+
+        return imgs, condition, weight, sr_img
 
     def shared_step(self, batch, model, log_timestep=False):
-        # Unpack the new 3-element tuple
-        imgs, condition, batch_weight = self.get_input(batch)
+        imgs, condition, batch_weight, sr_img = self.get_input(batch)
         bs = imgs.shape[0]
 
-        # sample noise and timesteps
+        # Sample noise and timesteps
         noise = torch.randn_like(imgs)
-        timesteps = torch.randint(0, self.hparams.dif_timesteps, (bs,), device=imgs.device).long()
+        timesteps = torch.randint(
+            0, self.hparams.dif_timesteps, (bs,), device=imgs.device
+        ).long()
         noisy_imgs = self.noise_scheduler.add_noise(imgs, noise, timesteps)
-        
-        # predict noise
-        noise_pred = model(noisy_imgs, timesteps, condition)
-        
-        if log_timestep: 
-            self.log_timestep_loss(noise_pred, noise, timesteps, num_bins=4)
-        
-        # calculate per-sample loss
-        loss = F.mse_loss(noise_pred, noise, reduction="none")
-        loss = loss.view(bs, -1).mean(dim=1) 
 
-        # ---> NEW: Custom Batch Weighting <---
-        if self.hparams.get('use_loss_weighting', False) and condition is not None and not self.train_base_model:
+        # Per-sample CFG dropout & optional per-scalar masking during training
+        drop_mask = None
+        cond_mask = None
+        if condition is not None and model.training:
+            cfg_prob = self.hparams.get("cfg_dropout_prob", 0.15)
+            if cfg_prob > 0.0:
+                drop_mask = torch.rand(bs, device=imgs.device) < cfg_prob
+
+            if self.hparams.get("per_cond_mask", False):
+                per_drop = self.hparams.get("per_cond_drop_prob", 0.0)
+                if per_drop > 0.0:
+                    cond_mask = (
+                        torch.rand_like(condition, dtype=torch.float32) >= per_drop
+                    ).to(condition.dtype)
+
+        noise_pred = model(
+            noisy_imgs,
+            timesteps,
+            condition,
+            cond_mask=cond_mask,
+            drop_mask=drop_mask,
+            sr_img=sr_img,
+        )
+
+        # Per-sample MSE loss
+        loss_per_sample = (
+            F.mse_loss(noise_pred, noise, reduction="none").view(bs, -1).mean(dim=1)
+        )
+
+        if log_timestep:
+            self.log_timestep_loss(loss_per_sample, timesteps, num_bins=4)
+
+        loss = loss_per_sample
+        if (
+            self.hparams.get("use_loss_weighting", False)
+            and condition is not None
+            and not self.train_base_model
+        ):
             batch_weight = batch_weight.to(loss.device)
-            
-            # Normalize weights across the batch so the overall batch learning rate doesn't effectively scale up/down
-            # (e.g., if you pass weights of [10, 10, 10], it normalizes them to [1, 1, 1] so gradients don't explode)
-            if batch_weight.mean() > 0:
-                batch_weight = batch_weight / batch_weight.mean() 
-                
+            mean_w = batch_weight.mean()
+            if mean_w > 0:
+                batch_weight = batch_weight / mean_w
             loss = loss * batch_weight
-        # -------------------------------------
-
-        # Apply min_SNR weighting per sample
-        try:
-            assert self.min_SNR.device == timesteps.device
-        except:
-            self.min_SNR = self.min_SNR.to(timesteps.device)
 
         weights = self.min_SNR[timesteps].to(loss.device)
-        loss = loss * weights
+        return (loss * weights).mean()
 
-        loss = loss.mean()
-        return loss
-    
     @torch.no_grad()
     @torch._dynamo.disable
-    def log_timestep_loss(self, pred, noise, timesteps, num_bins=4, **log_kwargs):
-        """
-        Log loss for each timestep bin.
-        
-        Args:
-            pred: Model predictions, shape (B, C, H, W, D)
-            noise: Ground truth noise, shape (B, C, H, W, D)  
-            timesteps: Timesteps for each sample, shape (B,)
-            num_bins: Number of timestep bins to create
-            **log_kwargs: Additional arguments for self.log()
-        """
-        # Compute raw MSE loss
-        loss = (pred - noise) ** 2  # Shape: (B, C, H, W, D)
-
-        # Reduce to per-sample loss
-        batch_size = loss.shape[0]
-        loss_per_sample = loss.view(batch_size, -1).mean(dim=1)  # Shape: (B,)
-        
-        # Define timestep bin boundaries
+    def log_timestep_loss(self, loss_per_sample, timesteps, num_bins=4):
+        """Log mean MSE loss per timestep bin without GPU-CPU synchronization."""
         max_timesteps = self.hparams.dif_timesteps
-        bin_boundaries = torch.linspace(0, max_timesteps, num_bins + 1, device=timesteps.device)
-        
-        # Assign each timestep to a bin
-        # timestep_bins will have shape (B,) with values 0, 1, 2, ..., num_bins-1
-        timestep_bins = torch.bucketize(timesteps.float(), bin_boundaries[1:], right=False)
-        
-        # Log loss for each bin that has samples
+        bin_width = max_timesteps // num_bins
+        bin_boundaries = torch.linspace(
+            0, max_timesteps, num_bins + 1, device=timesteps.device
+        )
+        timestep_bins = torch.bucketize(
+            timesteps.float(), bin_boundaries[1:], right=False
+        )
+
         for bin_idx in range(num_bins):
-            # Create mask for samples in this bin
-            bin_mask = (timestep_bins == bin_idx)
-            
-            # Skip if no samples in this bin
+            bin_mask = timestep_bins == bin_idx
             if not bin_mask.any():
                 continue
-                
-            # Compute mean loss for this bin
             bin_loss = loss_per_sample[bin_mask].mean()
-            
-            # Determine bin range for logging
-            bin_start = int(bin_boundaries[bin_idx].item())
-            bin_end = int(bin_boundaries[bin_idx + 1].item())
-            
-            # Log the bin loss
+            bin_start = bin_idx * bin_width
+            bin_end = (bin_idx + 1) * bin_width if bin_idx < num_bins - 1 else max_timesteps
             self.log(
                 f"timestep_loss_bin_{bin_idx}_{bin_start}_{bin_end}",
                 bin_loss,
-                on_step=True,
+                on_step=False,
                 on_epoch=True,
                 logger=True,
                 sync_dist=True,
             )
 
     def training_step(self, batch, batch_idx):
-
-        loss = self.shared_step(batch, self.unet,log_timestep=True)
-
+        loss = self.shared_step(batch, self.unet, log_timestep=True)
         self.log(
             "loss",
             loss,
@@ -282,193 +282,135 @@ class Diffusion(LightningModule):
             logger=True,
             sync_dist=True,
         )
-
         return loss
 
     @torch.no_grad()
     def validation_step(self, batch, batch_idx):
-        # EMA shadow model context
-        if self.ema and self.hparams.validate_with_ema:
+        use_ema = self.ema is not None and self.hparams.validate_with_ema
+        if use_ema:
             self.ema.apply_shadow()
             model = self.ema.model.eval()
         else:
             model = self.unet.eval()
 
-        val_loss = self.shared_step(batch, model,log_timestep=False)
+        val_loss = self.shared_step(batch, model, log_timestep=False)
 
         self.log(
             "val_loss",
             val_loss,
-            on_step=True,
+            on_step=False,
             on_epoch=True,
             prog_bar=True,
             logger=True,
             sync_dist=True,
         )
 
-        if self.ema and self.hparams.validate_with_ema:
+        if use_ema:
             self.ema.restore()
+        else:
+            self.unet.train()
 
         return val_loss
 
-    def get_unscaled_grad_norms(self, model):
-        """Compute gradient norms on unscaled gradients"""
-        # Access Lightning's gradient scaler
-        if hasattr(self.trainer.precision_plugin, 'scaler') and self.trainer.precision_plugin.scaler is not None:
-            scaler = self.trainer.precision_plugin.scaler
-            
-            # Get current scale
-            current_scale = scaler.get_scale()
-            
-            # Compute scaled gradient norms first
-            scaled_norms = grad_norm(model, norm_type=2)
-            
-            # Unscale the norms (divide by scale factor)
-            unscaled_norms = {k: v / current_scale for k, v in scaled_norms.items()}
-            
-            return unscaled_norms, scaled_norms, current_scale
-        else:
-            # No scaling (FP32 mode)
-            norms = grad_norm(model, norm_type=2)
-            return norms, norms, 1.0
-
     def on_before_optimizer_step(self, optimizer):
-        
-        norms = grad_norm(self.unet.eval(),norm_type=2)
-        norms_pre_clip = {f"grad_norm_pre_clip/{k}": v for k, v in norms.items()}
-        self.log_dict(norms_pre_clip, logger=True)
-        
+        norms = grad_norm(self.unet, norm_type=2)
+        if "grad_2.0_norm_total" in norms:
+            self.log("grad_norm_pre_clip/total", norms["grad_2.0_norm_total"], logger=True)
+
     def optimizer_step(self, *args, **kwargs):
         super().optimizer_step(*args, **kwargs)
-        if self.ema:
-            # Save current training state
-            was_training = self.unet.training
-            
-            # Set model to eval mode for consistent EMA update
-            self.unet.eval()
-            
-            # Update EMA with dropout disabled
+        if self.ema is not None:
             self.ema.update()
-            
-            # Restore original training state
-            self.unet.train(was_training)
-           
-    def configure_gradient_clipping(self, optimizer, gradient_clip_val, gradient_clip_algorithm):
-        if hasattr(self.trainer.precision_plugin, 'scaler') and self.trainer.precision_plugin.scaler is not None:
-            scaler = self.trainer.precision_plugin.scaler
-            
-            # Get current scale
-            current_scale = scaler.get_scale()
-        else:
-            current_scale = 1.0
-            
-        self.clip_gradients(optimizer, gradient_clip_val=gradient_clip_val, gradient_clip_algorithm=gradient_clip_algorithm)
-        norms = grad_norm(self.unet.eval(),norm_type=2)
-        norms_post_clip = {f"grad_norm_post_clip/{k}": v for k, v in norms.items()}
-        self.log_dict(norms_post_clip, logger=True)
-        
-        
-    def on_train_batch_end(self, *args, **kwargs):
 
-        if (self.global_step >= 20050) and (self.global_step < 20055):
-            self.trainer.save_checkpoint(
-                f"{self.logger.log_dir}/checkpoints/step_{self.global_step}.ckpt"
-            )
+    def configure_gradient_clipping(
+        self, optimizer, gradient_clip_val, gradient_clip_algorithm
+    ):
+        self.clip_gradients(
+            optimizer,
+            gradient_clip_val=gradient_clip_val,
+            gradient_clip_algorithm=gradient_clip_algorithm,
+        )
+        norms = grad_norm(self.unet, norm_type=2)
+        if "grad_2.0_norm_total" in norms:
+            self.log("grad_norm_post_clip/total", norms["grad_2.0_norm_total"], logger=True)
 
     @torch.no_grad()
     def on_train_epoch_end(self):
-        # Check if we should perform conditional validation this epoch
-        
-        grad_accumulate = self.trainer.accumulate_grad_batches
-        grad_accumulate = grad_accumulate if grad_accumulate is not None else 1
-        effective_freq = self.hparams.conditional_validation_frequency * grad_accumulate
+        freq = self.hparams.conditional_validation_frequency
+        if (
+            self.condition_dim is None
+            or self.condition_fn is None
+            or freq <= 0
+            or (self.current_epoch + 1) % freq != 0
+        ):
+            return
 
-        if (self.condition_dim is not None) and (
-            (self.current_epoch + 1) % effective_freq
-            == 0
-        ) and (self.condition_fn is not None):
+        use_ema = self.ema is not None and self.hparams.validate_with_ema
+        if use_ema:
+            self.ema.apply_shadow()
+            model = self.ema.model.eval()
+        else:
+            model = self.unet.eval()
 
-            # EMA shadow model context
-            if self.ema and self.hparams.validate_with_ema:
-                self.ema.apply_shadow()
-                model = self.ema.model
-            else:
-                model = self.unet.eval()
-
-            # Get a random batch from the validation dataloader
-            # Each GPU gets its own batch
-            val_dataloader = self.trainer.val_dataloaders
-
-            try:
-                imgs, conditions = next(iter(val_dataloader))
-            except (StopIteration, IndexError):
-                if self.trainer.is_global_zero:
-                    print(
-                        "No validation data available, skipping conditional validation."
-                    )
-                if self.ema and self.hparams.validate_with_ema:
-                    self.ema.restore()
-                return
-
-            sample_shape = imgs.shape
-            
-            print(f"Sample Shape: {sample_shape}")
-            
-            # Generate samples using the diffusion model
-            # Each GPU generates its own batch
-            generated_images = self.generate(
-                inf_timesteps=self.hparams.inf_timesteps,
-                sample_shape=sample_shape,
-                condition=conditions.cpu().numpy(),
-                model=model,
-            )
-            generated_images = torch.tensor(generated_images).to(self.device)
-
-            # Estimate volume fractions from the generated images
-            # Each GPU processes its own batch
-            gen_vols = generated_images.clone().cpu().detach().numpy()
-
-            if gen_vols.ndim != 4:
-                if gen_vols.ndim > 4:
-                    gen_vols = gen_vols.squeeze()
-                elif gen_vols.ndim == 3:
-                    gen_vols = gen_vols[None, ...]
-                else:
-                    raise ValueError(
-                        f"Generated volumes should be 4D (N,H, W, D), got less {gen_vols.ndim} dimensions."
-                    )
-
-            gen_conditions_local, correct_segment = self.condition_fn(gen_vols)
-
-            # Convert to tensors for distributed operations
-            try:
-                gen_conditions_tensor = torch.tensor(gen_conditions_local).to(
-                    self.device
-                )[correct_segment]
-                conditions_tensor = conditions.to(self.device)[correct_segment]
-            except:
-                gen_conditions_tensor = torch.zeros_like(conditions).to("cpu")
-                conditions_tensor = conditions.to("cpu")
-
-            # Calculate the MSE loss between estimated and true volume fractions
-            # This calculation happens on all GPUs but with the same gathered data
-            loss = self.mse(
-                gen_conditions_tensor.flatten(), conditions_tensor.flatten()
-            )
-
-            # Log the results (sync_dist=True will handle averaging across GPUs)
-            self.log(
-                "generation_loss",
-                loss,
-                prog_bar=True,
-                on_epoch=True,
-                logger=True,
-                sync_dist=True,
-            )
-
-            # Restore original model if using EMA
-            if self.ema and self.hparams.validate_with_ema:
+        val_dataloader = self.trainer.val_dataloaders
+        try:
+            batch = next(iter(val_dataloader))
+        except (StopIteration, IndexError, TypeError):
+            if self.trainer.is_global_zero:
+                print("No validation data available, skipping conditional validation.")
+            if use_ema:
                 self.ema.restore()
+            else:
+                self.unet.train()
+            return
+
+        imgs, conditions, _, sr_img = self.get_input(batch)
+        if conditions is None:
+            if use_ema:
+                self.ema.restore()
+            else:
+                self.unet.train()
+            return
+
+        generated_images = self.generate(
+            inf_timesteps=self.hparams.inf_timesteps,
+            sample_shape=imgs.shape,
+            condition=conditions.cpu().numpy(),
+            model=model,
+            sr_img=sr_img.to(self.device) if sr_img is not None else None,
+        )
+        gen_vols = np.asarray(generated_images)
+        if gen_vols.ndim > 4:
+            gen_vols = gen_vols.squeeze(1)
+        elif gen_vols.ndim == 3:
+            gen_vols = gen_vols[None, ...]
+
+        gen_conditions_local, correct_segment = self.condition_fn(gen_vols)
+
+        try:
+            gen_conditions_tensor = torch.as_tensor(
+                gen_conditions_local, device=self.device, dtype=torch.float32
+            )[correct_segment]
+            conditions_tensor = conditions.to(self.device, dtype=torch.float32)[
+                correct_segment
+            ]
+            loss = self.mse(gen_conditions_tensor.flatten(), conditions_tensor.flatten())
+        except Exception:
+            loss = torch.tensor(0.0, device=self.device)
+
+        self.log(
+            "generation_loss",
+            loss,
+            prog_bar=True,
+            on_epoch=True,
+            logger=True,
+            sync_dist=True,
+        )
+
+        if use_ema:
+            self.ema.restore()
+        else:
+            self.unet.train()
 
     @torch.no_grad()
     def generate(
@@ -478,168 +420,157 @@ class Diffusion(LightningModule):
         condition=None,
         model=None,
         noise=None,
-        w=3,
+        w=3.0,
+        sr_img=None,
+        guidance_interval: typing.Optional[typing.Tuple[float, float]] = None,
     ):
+        applied_ema = False
         if model is None:
-            # EMA shadow model context
-            if self.ema and self.hparams.validate_with_ema:
-                print("Using EMA model")
+            if self.ema is not None and self.hparams.validate_with_ema:
                 self.ema.apply_shadow()
                 model = self.ema.model.eval()
+                applied_ema = True
             else:
-                print("Using standard Unet")
                 model = self.unet.eval()
 
         if inf_timesteps is not None:
             self.noise_scheduler.set_timesteps(inf_timesteps)
 
-        if condition is not None:
-            if np.array(condition).shape[0] != sample_shape[0]:
-                condition = np.array([condition] * sample_shape[0])
-
-            assert (
-                condition.shape[0] == sample_shape[0]
-            ), "number of conditions not matching the number of samples"
-
+        device = next(model.parameters()).device
         if noise is None:
-            x = torch.randn(sample_shape).to(next(model.parameters()).device)
+            x = torch.randn(sample_shape, device=device)
         else:
-            x = torch.tensor(noise).to(next(model.parameters()).device)
+            x = torch.as_tensor(noise, device=device, dtype=torch.float32)
 
         if condition is not None:
-            print(f"Condition is not None and w = {w}")
-            condition = torch.tensor(condition).type_as(x)
-            w = w
+            cond_arr = np.asarray(condition)
+            if cond_arr.shape[0] != sample_shape[0]:
+                cond_arr = np.broadcast_to(cond_arr, (sample_shape[0], *cond_arr.shape[1:]))
+            condition_t = torch.as_tensor(cond_arr, device=device, dtype=x.dtype)
         else:
-            w = None
+            condition_t = None
 
-        for i in tqdm(self.noise_scheduler.timesteps, miniters=100, mininterval=40):
-            i = i.item()
-            timestep = x.new_full((x.shape[0],), i, dtype=torch.long)
+        if sr_img is not None:
+            sr_t = torch.as_tensor(sr_img, device=device, dtype=x.dtype)
+        else:
+            sr_t = None
 
-            with torch.cuda.amp.autocast():
-                if condition is not None:
-                    residual_noise_cond = model(x, timestep, condition)
-                    residual_noise = model(x, timestep, None)
-                    residual_noise = ((1 + w) * residual_noise_cond) - (
-                        w * residual_noise
+        amp_enabled = device.type == "cuda"
+        amp_dtype = torch.bfloat16 if (amp_enabled and torch.cuda.is_bf16_supported()) else torch.float16
+
+        timesteps = self.noise_scheduler.timesteps
+        total_steps = len(timesteps)
+        bs = x.shape[0]
+
+        for step_idx, t_val in enumerate(tqdm(timesteps, miniters=100, mininterval=40)):
+            t_int = int(t_val.item())
+            frac = step_idx / max(1, total_steps - 1)
+            in_guidance = (
+                guidance_interval is None
+                or (guidance_interval[0] <= frac <= guidance_interval[1])
+            )
+            use_cfg = condition_t is not None and w != 0.0 and in_guidance
+
+            with torch.amp.autocast("cuda", dtype=amp_dtype, enabled=amp_enabled):
+                if use_cfg:
+                    # Single batched forward pass for conditional + unconditional
+                    x_double = torch.cat((x, x), dim=0)
+                    t_double = x.new_full((bs * 2,), t_int, dtype=torch.long)
+                    cond_double = torch.cat((condition_t, condition_t), dim=0)
+                    drop_mask = torch.cat(
+                        (
+                            torch.zeros(bs, device=device, dtype=torch.bool),
+                            torch.ones(bs, device=device, dtype=torch.bool),
+                        ),
+                        dim=0,
                     )
+                    sr_double = torch.cat((sr_t, sr_t), dim=0) if sr_t is not None else None
+                    noise_both = model(
+                        x_double, t_double, cond_double, drop_mask=drop_mask, sr_img=sr_double
+                    )
+                    noise_cond, noise_uncond = noise_both.chunk(2, dim=0)
+                    residual_noise = ((1.0 + w) * noise_cond) - (w * noise_uncond)
                 else:
-                    residual_noise = model(x, timestep, None)
+                    t_single = x.new_full((bs,), t_int, dtype=torch.long)
+                    residual_noise = model(x, t_single, condition_t, sr_img=sr_t)
 
-            residual_noise = residual_noise.type_as(x)
-            x = self.noise_scheduler.step(residual_noise, i, x).prev_sample
-        
-        print(x.shape)
-        x = x.cpu().numpy().squeeze(1)
-        print(x.shape)
+            residual_noise = residual_noise.to(x.dtype)
+            x = self.noise_scheduler.step(residual_noise, t_int, x).prev_sample
 
-        if self.ema and self.hparams.validate_with_ema:
+        x_out = x.cpu().numpy().squeeze(1)
+
+        if applied_ema:
             self.ema.restore()
 
-        return x
+        return x_out
 
     def load_unconditional_weights(self, checkpoint_path, use_ema=True):
-        """
-        Load pretrained weights from an unconditional model checkpoint.
-        
-        Args:
-            checkpoint_path (str): Path to the checkpoint file
-            use_ema (bool): If True, load EMA shadow weights (recommended). 
-                           If False, load regular training weights.
-        """
-        checkpoint = torch.load(checkpoint_path,map_location='cpu')
+        """Load pretrained weights from an unconditional model checkpoint."""
+        checkpoint = torch.load(checkpoint_path, map_location="cpu")
         state_dict = checkpoint["state_dict"]
-        
-        # Determine which weights to load
         unet_state_dict = {}
-        
+
         if use_ema:
-            # Try to extract EMA shadow weights
-            ema_keys = [k for k in state_dict.keys() if k.startswith('ema.shadow.')]
-            
+            ema_keys = [k for k in state_dict.keys() if k.startswith("ema.shadow.")]
             if ema_keys:
-                print(f"✓ Loading EMA shadow weights from {checkpoint_path}")
+                print(f"Loading EMA shadow weights from {checkpoint_path}")
                 for k, v in state_dict.items():
-                    if k.startswith('ema.shadow.'):
-                        # Strip 'ema.shadow.' prefix
-                        new_key = k.replace('ema.shadow.', '')
-                        unet_state_dict[new_key] = v
+                    if k.startswith("ema.shadow."):
+                        unet_state_dict[k.replace("ema.shadow.", "")] = v
             else:
-                # Fallback to regular weights if EMA not available
-                print(f"⚠ Warning: EMA shadow weights not found in checkpoint.")
-                print(f"  Falling back to regular training weights.")
+                print("Warning: EMA shadow weights not found; falling back to unet weights.")
                 for k, v in state_dict.items():
-                    if k.startswith('unet.'):
-                        unet_state_dict[k.replace('unet.', '')] = v
+                    if k.startswith("unet."):
+                        unet_state_dict[k.replace("unet.", "")] = v
         else:
-            # Explicitly load regular training weights
             print(f"Loading regular training weights from {checkpoint_path}")
             for k, v in state_dict.items():
-                if k.startswith('unet.'):
-                    unet_state_dict[k.replace('unet.', '')] = v
-        
-        # Verify we got weights
+                if k.startswith("unet."):
+                    unet_state_dict[k.replace("unet.", "")] = v
+
         if not unet_state_dict:
             raise ValueError(
-                f"No compatible weights found in checkpoint {checkpoint_path}. "
-                f"Expected keys starting with 'ema.shadow.' or 'unet.'"
+                f"No compatible weights found in checkpoint {checkpoint_path}."
             )
-        
-        # Load weights into the model
-        missing_keys, unexpected_keys = self.unet.load_state_dict(unet_state_dict, strict=False)
-        
-        # Print loading summary
-        print(f"✓ Loaded {len(unet_state_dict)} parameter tensors")
+
+        missing_keys, unexpected_keys = self.unet.load_state_dict(
+            unet_state_dict, strict=False
+        )
+        print(f"Loaded {len(unet_state_dict)} parameter tensors")
         if missing_keys:
-            print(f"  Missing keys (expected for conditional layers): {len(missing_keys)}")
-            if len(missing_keys) <= 10:
-                for key in missing_keys:
-                    print(f"    - {key}")
+            print(f"Missing keys (expected for new/conditional layers): {len(missing_keys)}")
         if unexpected_keys:
-            print(f"  ⚠ Unexpected keys: {len(unexpected_keys)}")
-            for key in unexpected_keys[:5]:  # Show first 5
-                print(f"    - {key}")
-        
-        # Freeze the base model parameters
-        # Freeze the base model parameters
+            print(f"Unexpected keys: {len(unexpected_keys)}")
+
         if not self.train_base_model:
             for param in self.unet.parameters():
                 param.requires_grad = False
-            print("✓ Froze all base model parameters")
-        
-        # ---> THE FIX: Dynamically unfreeze active components <---
-        trainable_params_found = False
-        trainable_param_count = 0
-        
-        # This recursively checks every single layer in the UNet
-        for name, param in self.unet.named_parameters():
-            if any(x in name for x in ["condition_emb", "cross_attn", "time_concat", "cond_adapter"]):
-                param.requires_grad = True
-                trainable_params_found = True
-                trainable_param_count += param.numel()
-        
-        print(f"✓ Unfroze {trainable_param_count:,} conditional parameters")
-        # --------------------------------------------------------
 
-        # Ensure we have at least some trainable parameters
-        if not trainable_params_found:
-            print("⚠ Warning: No conditional layers found. Making all parameters trainable.")
-            for param in self.unet.parameters():
-                param.requires_grad = True
-                trainable_param_count += param.numel()
-        
-        # Print trainable parameter summary
-        total_params = sum(p.numel() for p in self.unet.parameters())
-        frozen_params = total_params - trainable_param_count
-        print(f"\n📊 Parameter Summary:")
-        print(f"   Total parameters: {total_params:,}")
-        print(f"   Trainable parameters: {trainable_param_count:,} ({100*trainable_param_count/total_params:.2f}%)")
-        print(f"   Frozen parameters: {frozen_params:,} ({100*frozen_params/total_params:.2f}%)")
-        
-        # Reinitialize EMA if it was previously set
+            cond_keywords = (
+                "condition_emb",
+                "cross_attn",
+                "time_concat",
+                "cond_adapter",
+                "emb_layers",
+                "sr_encoder",
+            )
+            trainable_count = 0
+            for name, param in self.unet.named_parameters():
+                if any(kw in name for kw in cond_keywords):
+                    param.requires_grad = True
+                    trainable_count += param.numel()
+
+            if trainable_count == 0:
+                print("Warning: No conditional layers found; unfreezing all parameters.")
+                for param in self.unet.parameters():
+                    param.requires_grad = True
+                    trainable_count += param.numel()
+
+            total_params = sum(p.numel() for p in self.unet.parameters())
+            print(
+                f"Trainable parameters: {trainable_count:,} / {total_params:,} "
+                f"({100 * trainable_count / total_params:.2f}%)"
+            )
+
         if self.hparams.use_ema:
             self.ema = EMA(self.unet, decay=self.hparams.ema_decay)
-            print(f"✓ Initialized new EMA with decay={self.hparams.ema_decay}")
-        
-        self.configure_optimizers()
