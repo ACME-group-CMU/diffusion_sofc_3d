@@ -37,6 +37,10 @@ def main(config):
         batch_size=config.training.batch_size,
         num_workers=config.training.n_cpu,
         weighting=config.model.get("weighted_sampling", False),
+        volume_file=config.data.get("volume_file", None),
+        img_size=config.data.img_size,
+        train_csv=config.data.get("train_csv", None),
+        val_csv=config.data.get("val_csv", None),
     )
 
     model = Diffusion(
@@ -170,6 +174,10 @@ class MicroData(LightningDataModule):
         num_workers: int = 1,
         apply_sym: bool = True,
         weighting: bool = False,
+        volume_file: typing.Optional[str] = None,
+        img_size: typing.Optional[int] = None,
+        train_csv: typing.Optional[str] = None,
+        val_csv: typing.Optional[str] = None,
     ):
         super().__init__()
         self.data_dir = data_path
@@ -178,20 +186,30 @@ class MicroData(LightningDataModule):
         self.num_workers = num_workers
         self.apply_symmetry = apply_sym
         self.weighting = weighting
+        # Folder mode (default) reads per-crop .npy files from data_path;
+        # file mode (volume_file set) crops on the fly from one large .npy volume.
+        self.volume_file = volume_file
+        self.img_size = img_size
+        self.train_csv = train_csv or os.path.join(data_path, "train_weighted.csv")
+        self.val_csv = val_csv or os.path.join(data_path, "validation_weighted.csv")
 
     def setup(self, stage: typing.Optional[str] = None):
         if stage == "fit" or stage is None:
             self.data_train = BuildDataset(
                 data_path=self.data_dir,
-                conditional_csv=os.path.join(self.data_dir, "train_weighted.csv"),
+                conditional_csv=os.path.expanduser(self.train_csv),
                 characteristics=self.characteristics,
                 apply_symmetry=self.apply_symmetry,
+                volume_file=self.volume_file,
+                img_size=self.img_size,
             )
             self.data_val = BuildDataset(
                 data_path=self.data_dir,
-                conditional_csv=os.path.join(self.data_dir, "validation_weighted.csv"),
+                conditional_csv=os.path.expanduser(self.val_csv),
                 characteristics=self.characteristics,
                 apply_symmetry=self.apply_symmetry,
+                volume_file=self.volume_file,
+                img_size=self.img_size,
             )
 
     def train_dataloader(self) -> DataLoader:
