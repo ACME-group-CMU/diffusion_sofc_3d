@@ -31,4 +31,4 @@ fi
 CONFIG_FILE="${CONFIG_FILE/#\~/$HOME}"
 
 nvidia-smi    # writes the assigned GPU to the .out file
-python3 -u main.py --config "$CONFIG_FILE"
+python3 -u main.py --config "$CONFIG_FILE" "${@:2}"   # extra args, e.g. --no-wandb

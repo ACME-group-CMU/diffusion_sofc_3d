@@ -11,7 +11,6 @@ import torch
 from torch.utils.data import DataLoader, WeightedRandomSampler
 
 from pytorch_lightning import LightningDataModule, Trainer, seed_everything
-from pytorch_lightning.loggers import TensorBoardLogger
 from pytorch_lightning.callbacks.progress import TQDMProgressBar
 from pytorch_lightning.callbacks import Callback, ModelCheckpoint
 from pytorch_lightning.plugins.environments import SLURMEnvironment
@@ -19,12 +18,13 @@ from pytorch_lightning.utilities import rank_zero_only
 
 from diffusion import Diffusion
 from data import BuildDataset
+from monitoring import setup_logging, finish_wandb
 
 warnings.filterwarnings("ignore")
 torch.set_float32_matmul_precision("medium")
 
 
-def main(config):
+def main(config, use_wandb=True, config_path=None):
     """Main function to set up and start the training process."""
     if (config.training.n_gpu * config.training.n_nodes > 1) and config.training.divide_batch:
         config.training.batch_size = config.training.batch_size // (
@@ -139,24 +139,28 @@ def main(config):
 
     tqdm_callback = TQDMProgressBar(refresh_rate=64)
 
+    # TensorBoard (always, loggers[0]) + optional W&B, and the monitoring callbacks.
     # Fixed run folder so a requeued job (same SLURM_JOB_ID) writes to the same place.
-    run_name = config.logging.get("run_name", None) or os.environ.get("SLURM_JOB_ID")
-    logger = TensorBoardLogger(
-        save_dir=config.logging.dir, name="lightning_logs", version=run_name
-    )
+    loggers, monitor_callbacks = setup_logging(config, use_wandb=use_wandb, config_path=config_path)
+    logger = loggers[0]
     ckpt_path = resolve_resume_ckpt(logger.log_dir, config.logging.ckpt)
 
     # Our PreemptionHandler replaces Lightning's SLURM auto-requeue.
     plugins = [SLURMEnvironment(auto_requeue=False)] if SLURMEnvironment.detect() else None
 
     trainer = Trainer(
-        logger=logger,
+        logger=loggers,
         default_root_dir=config.logging.dir,
         accelerator="auto",
         devices=config.training.n_gpu,
         num_nodes=config.training.n_nodes,
         max_epochs=config.training.n_epochs,
         max_steps=config.training.n_steps,
+        limit_train_batches=(
+            config.training.samples_per_epoch
+            // (config.training.batch_size * config.training.grad_accumulate)
+            if config.training.get("samples_per_epoch") else 1.0
+        ),
         strategy=strategy,
         deterministic=config.training.get("deterministic", False),
         callbacks=[
@@ -167,6 +171,7 @@ def main(config):
             best_val_callback,
             resume_callback,
             PreemptionHandler(os.path.join(logger.log_dir, "checkpoints", "last.ckpt")),
+            *monitor_callbacks,
         ],
         plugins=plugins,
         precision=config.training.precision,
@@ -223,6 +228,8 @@ class PreemptionHandler(Callback):
                 except OSError as e:
                     print(f"Requeue failed ({e}); resubmit manually to resume.", flush=True)
         trainer.strategy.barrier()
+        if trainer.is_global_zero:
+            finish_wandb(preempted=True)
         sys.stdout.flush()
         sys.stderr.flush()
         os._exit(0)
@@ -326,8 +333,14 @@ if __name__ == "__main__":
         description="Run the model with a specified configuration file."
     )
     parser.add_argument("--config", type=str, help="Path to the configuration file.")
+    parser.add_argument(
+        "--wandb",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Also log to Weights & Biases (default). --no-wandb: TensorBoard only.",
+    )
     args = parser.parse_args()
 
     print(args.config)
     config = OmegaConf.load(args.config)
-    main(config)
+    main(config, use_wandb=args.wandb, config_path=args.config)

@@ -284,32 +284,31 @@ class Diffusion(LightningModule):
         )
         return loss
 
+    def _val_uses_ema(self):
+        return self.ema is not None and self.hparams.validate_with_ema
+
+    def on_validation_epoch_start(self):
+        if self._val_uses_ema():
+            self.ema.apply_shadow()
+            self.ema.model.eval()
+        else:
+            self.unet.eval()
+
+    def on_validation_epoch_end(self):
+        if self._val_uses_ema():
+            self.ema.restore()
+        self.unet.train()
+
     @torch.no_grad()
     def validation_step(self, batch, batch_idx):
-        use_ema = self.ema is not None and self.hparams.validate_with_ema
-        if use_ema:
-            self.ema.apply_shadow()
-            model = self.ema.model.eval()
-        else:
-            model = self.unet.eval()
+        model = self.ema.model if self._val_uses_ema() else self.unet
+        # Same noise + timesteps every validation run -> comparable val_loss
+        with torch.random.fork_rng(devices=[self.device] if self.device.type == "cuda" else []):
+            torch.manual_seed(batch_idx)
+            val_loss = self.shared_step(batch, model, log_timestep=False)
 
-        val_loss = self.shared_step(batch, model, log_timestep=False)
-
-        self.log(
-            "val_loss",
-            val_loss,
-            on_step=False,
-            on_epoch=True,
-            prog_bar=True,
-            logger=True,
-            sync_dist=True,
-        )
-
-        if use_ema:
-            self.ema.restore()
-        else:
-            self.unet.train()
-
+        self.log("val_loss", val_loss, on_step=False, on_epoch=True,
+                 prog_bar=True, logger=True, sync_dist=True)
         return val_loss
 
     def on_before_optimizer_step(self, optimizer):
